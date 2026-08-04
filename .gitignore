@@ -32,6 +32,12 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.example
+!bridge/.env.example
+
+# Telegram user session (full account access — never commit)
+bridge/*.session
+bridge/*.session-journal
 
 # vercel
 .vercel
