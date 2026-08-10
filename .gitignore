@@ -39,6 +39,9 @@ yarn-error.log*
 bridge/*.session
 bridge/*.session-journal
 
+# Generated MT5 auto-login config (contains password)
+bridge/mt5_auto.ini
+
 # vercel
 .vercel
 

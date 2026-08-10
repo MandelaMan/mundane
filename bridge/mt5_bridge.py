@@ -28,10 +28,11 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from typing import Any
 
-import requests
+import http_util
 
 try:
     import MetaTrader5 as mt5
@@ -67,15 +68,18 @@ def api_headers() -> dict[str, str]:
     return headers
 
 
-def fetch_pending(base_url: str) -> list[dict[str, Any]]:
-    res = requests.get(
+def fetch_work(base_url: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    res = http_util.get(
         f"{base_url.rstrip('/')}/api/trades/pending",
         headers=api_headers(),
-        timeout=30,
+        label="bridge:pending",
+        max_attempts=5,
     )
     res.raise_for_status()
     data = res.json()
-    return data.get("trades") or []
+    pending = data.get("trades") or []
+    closing = data.get("closing") or []
+    return pending, closing
 
 
 def complete_trade(
@@ -94,16 +98,22 @@ def complete_trade(
     if volume is not None:
         payload["volume"] = volume
 
-    res = requests.post(
+    # Extra attempts: order may already be live on MT5 — must ack the app.
+    res = http_util.post(
         f"{base_url.rstrip('/')}/api/trades/{trade_id}/complete",
         headers={**api_headers(), "Content-Type": "application/json"},
         data=json.dumps(payload),
-        timeout=30,
+        label="bridge:complete",
+        max_attempts=8,
     )
     res.raise_for_status()
 
 
-def init_mt5() -> None:
+def init_mt5(*, attempts: int = 12, delay_s: float = 5.0) -> None:
+    """
+    Connect to the MT5 terminal. Retries on IPC timeout (-10005) and
+    similar transient failures while the terminal is still starting.
+    """
     if mt5 is None:
         raise RuntimeError("MetaTrader5 package is not installed")
 
@@ -112,15 +122,78 @@ def init_mt5() -> None:
     server = env("MT5_SERVER")
     path = os.getenv("MT5_PATH")  # optional terminal path
 
-    ok = mt5.initialize(path) if path else mt5.initialize()
-    if not ok:
-        raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
+    last_err: Any = None
+    for attempt in range(1, attempts + 1):
+        try:
+            mt5.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
 
-    authorized = mt5.login(login, password=password, server=server)
-    if not authorized:
-        err = mt5.last_error()
-        mt5.shutdown()
-        raise RuntimeError(f"MT5 login failed: {err}")
+        ok = (
+            mt5.initialize(
+                path,
+                login=login,
+                password=password,
+                server=server,
+                timeout=60_000,
+            )
+            if path
+            else mt5.initialize(
+                login=login,
+                password=password,
+                server=server,
+                timeout=60_000,
+            )
+        )
+        if not ok:
+            last_err = mt5.last_error()
+            print(
+                f"[bridge] MT5 initialize failed ({attempt}/{attempts}): {last_err}",
+                flush=True,
+            )
+            time.sleep(delay_s)
+            continue
+
+        # initialize(... login=) often already authorized; login() reinforces / switches.
+        authorized = mt5.login(login, password=password, server=server)
+        if not authorized:
+            last_err = mt5.last_error()
+            info = mt5.account_info()
+            # Some builds return False from login() even when already on the account.
+            if info is not None and int(info.login) == login:
+                print(
+                    f"[bridge] MT5 already on account {login} "
+                    f"(login()={last_err}) — continuing",
+                    flush=True,
+                )
+                return
+            mt5.shutdown()
+            print(
+                f"[bridge] MT5 login failed ({attempt}/{attempts}): {last_err}",
+                flush=True,
+            )
+            time.sleep(delay_s)
+            continue
+
+        info = mt5.account_info()
+        if info is not None:
+            print(
+                f"[bridge] MT5 logged in as {info.login} @ {info.server}",
+                flush=True,
+            )
+        return
+
+    raise RuntimeError(f"MT5 initialize failed after {attempts} attempts: {last_err}")
+
+
+def ensure_mt5() -> None:
+    """Reconnect MT5 if the terminal dropped the session."""
+    assert mt5 is not None
+    info = mt5.account_info()
+    if info is not None:
+        return
+    print("[bridge] MT5 session lost — reconnecting…", flush=True)
+    init_mt5()
 
 
 def resolve_symbol(symbol: str) -> str | None:
@@ -303,8 +376,137 @@ def place_order(trade: dict[str, Any]) -> tuple[bool, int | None, str | None, fl
     return True, ticket, None, volume
 
 
+def _comment_for(trade_id: str) -> str:
+    # MT5 truncates comments (~31 chars); match the prefix we set on place.
+    return f"mundane:{trade_id[:20]}"
+
+
+def close_or_cancel(trade: dict[str, Any]) -> tuple[bool, str | None]:
+    """
+    Cancel a pending order or close an open position for a superseded trade.
+    Matches by ticket, then by magic + comment prefix.
+    """
+    assert mt5 is not None
+
+    magic = int(os.getenv("MT5_MAGIC", "20260804"))
+    ticket = trade.get("mt5Ticket")
+    comment = _comment_for(str(trade["id"]))
+    symbol = resolve_symbol(trade["symbol"])
+    deviation = int(os.getenv("MT5_DEVIATION", "20"))
+
+    def matches_order(order: Any) -> bool:
+        if int(order.magic) != magic:
+            return False
+        if ticket is not None and int(order.ticket) == int(ticket):
+            return True
+        return str(getattr(order, "comment", "") or "").startswith(comment[:31])
+
+    def matches_position(pos: Any) -> bool:
+        if int(pos.magic) != magic:
+            return False
+        if ticket is not None and int(pos.ticket) == int(ticket):
+            return True
+        return str(getattr(pos, "comment", "") or "").startswith(comment[:31])
+
+    # Pending orders first
+    orders = mt5.orders_get() or ()
+    for order in orders:
+        if not matches_order(order):
+            continue
+        request = {
+            "action": mt5.TRADE_ACTION_REMOVE,
+            "order": int(order.ticket),
+            "symbol": order.symbol,
+            "magic": magic,
+            "comment": f"close:{str(trade['id'])[:16]}",
+        }
+        result = mt5.order_send(request)
+        if result is None:
+            return False, f"cancel None: {mt5.last_error()}"
+        if result.retcode != mt5.TRADE_RETCODE_DONE:
+            return (
+                False,
+                f"cancel retcode={result.retcode} comment={result.comment}",
+            )
+        return True, None
+
+    # Open positions (pending may have filled)
+    positions = mt5.positions_get(symbol=symbol) if symbol else mt5.positions_get()
+    positions = positions or ()
+    for pos in positions:
+        if not matches_position(pos):
+            continue
+        tick = mt5.symbol_info_tick(pos.symbol)
+        if tick is None:
+            return False, f"No tick data for {pos.symbol}"
+        filling = pick_filling_mode(pos.symbol)
+        is_buy = pos.type == mt5.POSITION_TYPE_BUY
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": pos.symbol,
+            "volume": float(pos.volume),
+            "type": mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY,
+            "position": int(pos.ticket),
+            "price": tick.bid if is_buy else tick.ask,
+            "deviation": deviation,
+            "magic": magic,
+            "comment": f"close:{str(trade['id'])[:16]}",
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": filling,
+        }
+        result = mt5.order_send(request)
+        if result is None:
+            return False, f"close None: {mt5.last_error()}"
+        if result.retcode != mt5.TRADE_RETCODE_DONE:
+            return (
+                False,
+                f"close retcode={result.retcode} comment={result.comment}",
+            )
+        return True, None
+
+    # Nothing left on MT5 — treat as already gone (TP/SL or manual).
+    return True, None
+
+
+def send_heartbeat(base_url: str, dry_run: bool, detail: str = "") -> None:
+    payload = {"source": "bridge", "dryRun": dry_run, "detail": detail}
+    try:
+        res = http_util.post(
+            f"{base_url.rstrip('/')}/api/bridge/heartbeat",
+            headers={**api_headers(), "Content-Type": "application/json"},
+            data=json.dumps(payload),
+            label="bridge:heartbeat",
+            timeout=(5, 15),
+            max_attempts=3,
+        )
+        if res.status_code >= 400:
+            print(f"[bridge] heartbeat HTTP {res.status_code}: {res.text[:200]}", flush=True)
+    except Exception:  # noqa: BLE001
+        # http_util already logged sparsely
+        pass
+
+
+def refresh_detail(dry_bridge: bool) -> str:
+    if dry_bridge:
+        return "dry_run"
+    try:
+        ensure_mt5()
+        bal = account_balance()
+        lot = lot_size_from_balance(bal)
+        return f"balance={bal:.2f} lot={lot}"
+    except Exception as exc:  # noqa: BLE001
+        return f"mt5_error:{exc}"
+
+
 def main() -> None:
     load_dotenv()
+    # Ensure logs show up immediately when not attached to a TTY
+    try:
+        sys.stdout.reconfigure(line_buffering=True)  # type: ignore[attr-defined]
+        sys.stderr.reconfigure(line_buffering=True)  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        pass
+
     base_url = env("APP_BASE_URL")
     poll = float(os.getenv("POLL_SECONDS", "3"))
     dry_bridge = os.getenv("BRIDGE_DRY_RUN", "false").lower() in (
@@ -313,19 +515,73 @@ def main() -> None:
         "yes",
     )
 
-    print(f"[bridge] polling {base_url} every {poll}s")
+    print(f"[bridge] polling {base_url} every {poll}s", flush=True)
+    detail = "dry_run"
     if dry_bridge:
-        print("[bridge] BRIDGE_DRY_RUN=true — will acknowledge without MT5")
+        print(
+            "[bridge] BRIDGE_DRY_RUN=true — will acknowledge without MT5",
+            flush=True,
+        )
     else:
         init_mt5()
-        bal = account_balance()
-        lot = lot_size_from_balance(bal)
-        print(f"[bridge] MT5 connected — balance=${bal:.2f} lot/leg={lot}")
+        detail = refresh_detail(False)
+        print(f"[bridge] MT5 connected — {detail}", flush=True)
 
+    consecutive_net_errors = 0
+    loops = 0
     try:
         while True:
             try:
-                pending = fetch_pending(base_url)
+                loops += 1
+                # Refresh balance/lot periodically and after MT5 blips
+                if not dry_bridge and loops % 20 == 1:
+                    detail = refresh_detail(False)
+
+                send_heartbeat(base_url, dry_bridge, detail)
+                pending, closing = fetch_work(base_url)
+                consecutive_net_errors = 0
+
+                # Close superseded legs before placing anything new.
+                for trade in closing:
+                    tid = trade["id"]
+                    leg = trade.get("leg")
+                    leg_s = f" leg={leg}" if leg is not None else ""
+                    print(
+                        f"[bridge] closing {tid}{leg_s} "
+                        f"ticket={trade.get('mt5Ticket')}",
+                        flush=True,
+                    )
+                    if dry_bridge:
+                        complete_trade(
+                            base_url,
+                            tid,
+                            "failed",
+                            error="Superseded (BRIDGE_DRY_RUN)",
+                        )
+                        continue
+                    try:
+                        ensure_mt5()
+                        ok, err = close_or_cancel(trade)
+                        if ok:
+                            complete_trade(
+                                base_url,
+                                tid,
+                                "failed",
+                                error=trade.get("error")
+                                or "Superseded by new signal",
+                            )
+                            print(f"[bridge] closed/cancelled {tid}", flush=True)
+                        else:
+                            # Leave as closing for retry next poll
+                            print(f"[bridge] close FAILED {tid}: {err}", flush=True)
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[bridge] close error {tid}: {exc}", flush=True)
+
+                # Wait until closes finish before opening the new signal's legs.
+                if closing:
+                    time.sleep(poll)
+                    continue
+
                 for trade in pending:
                     tid = trade["id"]
                     leg = trade.get("leg")
@@ -338,6 +594,15 @@ def main() -> None:
                         complete_trade(
                             base_url, tid, "skipped", error="BRIDGE_DRY_RUN"
                         )
+                        continue
+
+                    try:
+                        ensure_mt5()
+                    except Exception as exc:  # noqa: BLE001
+                        complete_trade(
+                            base_url, tid, "failed", error=f"MT5 reconnect: {exc}"
+                        )
+                        print(f"[bridge] FAILED: MT5 reconnect: {exc}")
                         continue
 
                     ok, ticket, err, volume = place_order(trade)
@@ -356,7 +621,15 @@ def main() -> None:
                         )
                         print(f"[bridge] FAILED: {err}")
             except Exception as exc:  # noqa: BLE001
-                print(f"[bridge] loop error: {exc}")
+                consecutive_net_errors += 1
+                # Back off harder during prolonged outages so we don't hammer DNS
+                backoff = min(poll * (2 ** min(consecutive_net_errors, 4)), 60)
+                print(
+                    f"[bridge] loop error (backoff {backoff:.0f}s): {exc}",
+                    flush=True,
+                )
+                time.sleep(backoff)
+                continue
 
             time.sleep(poll)
     finally:

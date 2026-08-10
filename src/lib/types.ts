@@ -4,6 +4,7 @@ export type TradeStatus =
   | "pending"
   | "submitted"
   | "partial"
+  | "closing"
   | "filled"
   | "failed"
   | "skipped";
@@ -57,7 +58,10 @@ export interface TradeOrder {
 export interface AppConfig {
   /** Fallback only — live lot comes from MT5 account balance tiers */
   lotSize: number;
-  /** Max concurrent pending/submitted/partial legs across all signals */
+  /**
+   * Absolute cap on pending/submitted/partial legs. New signals supersede
+   * prior opens (close old → open new), so this is mainly a safety rail.
+   */
   maxOpenTrades: number;
   /** Identical orders opened per signal (each with SL + TP1) */
   tradesPerSignal: number;

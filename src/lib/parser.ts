@@ -1,29 +1,93 @@
+/**
+ * FOREX TRADEMASTERS signal filter + parser.
+ *
+ * ONLY these channel messages are actionable. Everything else is ignored.
+ *
+ * Accepted shapes (BUY or SELL):
+ *
+ *   FOREX TRADEMASTERS 🇬🇧 🇺🇸
+ *   📊 XAUUSD BUY SIGNAL
+ *
+ *   Entry Zone: 4060-4065
+ *   Stop Loss (SL): 4050
+ *
+ *   🎯 Take Profit Targets:
+ *   TP1: 4070
+ *   TP2: 4075
+ *   TP3: 4080
+ *   TP4: OPEN(4085)
+ *
+ *   ⚠️ Ensure strict risk management…
+ *
+ * SELL example (entry may be listed high→low):
+ *
+ *   📊 XAUUSD SELL SIGNAL
+ *   Entry Zone: 4077-4067
+ *   Stop Loss (SL): 4087
+ *   TP1…TP4: OPEN (4047)
+ */
+
 import type { TakeProfit, TradeSide, TradingSignal } from "./types";
 
+/** e.g. "📊 XAUUSD BUY SIGNAL" or "XAUUSD SELL SIGNAL" */
 const SIGNAL_LINE =
-  /(?:📊\s*)?([A-Z]{3,12})\s+(BUY|SELL)\s+SIGNAL/i;
+  /(?:📊\s*)?([A-Z]{6,12})\s+(BUY|SELL)\s+SIGNAL\b/i;
 
+/** e.g. "Entry Zone: 4060-4065" or "4077-4067" (order does not matter) */
 const ENTRY_ZONE =
   /Entry\s*Zone\s*:\s*([\d]+(?:\.\d+)?)\s*[-–—]\s*([\d]+(?:\.\d+)?)/i;
 
+/** e.g. "Stop Loss (SL): 4050" */
 const STOP_LOSS =
   /Stop\s*Loss(?:\s*\(\s*SL\s*\))?\s*:\s*([\d]+(?:\.\d+)?)/i;
 
+/** Requires the Take Profit Targets section used by FOREX TRADEMASTERS */
+const TP_SECTION = /Take\s*Profit\s*Targets\s*:/i;
+
+/**
+ * e.g. "TP1: 4070", "TP4: OPEN(4085)", "TP4: OPEN (4047)", "TP4:OPEN (4084)"
+ */
 const TP_LINE =
   /TP\s*(\d+)\s*:\s*(?:OPEN\s*)?\(?\s*([\d]+(?:\.\d+)?)\s*\)?/gi;
 
+const IGNORE_REASON =
+  "Ignored — not a FOREX TRADEMASTERS XAUUSD BUY/SELL SIGNAL (need signal line + Entry Zone + Stop Loss + Take Profit Targets)";
+
 /**
- * Returns true when a Telegram message looks like a trading signal
- * (FOREX TRADEMASTERS style and close variants).
+ * True only for FOREX TRADEMASTERS-style signals.
+ * All other channel chatter returns false and must be ignored.
  */
 export function isTradingSignal(text: string): boolean {
-  if (!text) return false;
-  return SIGNAL_LINE.test(text) && ENTRY_ZONE.test(text) && STOP_LOSS.test(text);
+  if (!text?.trim()) return false;
+  const cleaned = normalize(text);
+  // Reset /g lastIndex before .test on shared regexes that use /g elsewhere
+  TP_LINE.lastIndex = 0;
+  return (
+    SIGNAL_LINE.test(cleaned) &&
+    ENTRY_ZONE.test(cleaned) &&
+    STOP_LOSS.test(cleaned) &&
+    TP_SECTION.test(cleaned) &&
+    hasTakeProfitLevels(cleaned)
+  );
+}
+
+export function ignoreReason(): string {
+  return IGNORE_REASON;
+}
+
+function normalize(text: string): string {
+  return text.replace(/\u00a0/g, " ").replace(/\r\n/g, "\n").trim();
+}
+
+function hasTakeProfitLevels(text: string): boolean {
+  TP_LINE.lastIndex = 0;
+  return TP_LINE.test(text);
 }
 
 function parseTakeProfits(text: string): TakeProfit[] {
   const results: TakeProfit[] = [];
   const seen = new Set<number>();
+  TP_LINE.lastIndex = 0;
 
   for (const match of text.matchAll(TP_LINE)) {
     const level = Number(match[1]);
@@ -88,15 +152,15 @@ export interface ParseFailure {
 }
 
 /**
- * Parse FOREX TRADEMASTERS-style signal text into a structured trade.
+ * Parse a FOREX TRADEMASTERS BUY/SELL signal. Non-matching text fails.
  */
 export function parseTradingSignal(
   text: string
 ): ParseResult | ParseFailure {
-  const cleaned = text.replace(/\u00a0/g, " ").trim();
+  const cleaned = normalize(text);
 
   if (!isTradingSignal(cleaned)) {
-    return { ok: false, reason: "Message is not a trading signal" };
+    return { ok: false, reason: IGNORE_REASON };
   }
 
   const signalMatch = cleaned.match(SIGNAL_LINE);
@@ -112,6 +176,7 @@ export function parseTradingSignal(
     return { ok: false, reason: "Could not parse Entry Zone" };
   }
 
+  // Zone may be written low-high (BUY) or high-low (SELL) — normalize.
   const entryA = Number(entryMatch[1]);
   const entryB = Number(entryMatch[2]);
   const entryLow = Math.min(entryA, entryB);
@@ -126,6 +191,9 @@ export function parseTradingSignal(
   const takeProfits = parseTakeProfits(cleaned);
   if (takeProfits.length === 0) {
     return { ok: false, reason: "No take-profit levels found" };
+  }
+  if (!takeProfits.some((tp) => tp.level === 1)) {
+    return { ok: false, reason: "TP1 is required" };
   }
 
   const consistencyError = assertSideConsistency(
@@ -161,6 +229,7 @@ export function entryMidpoint(entryLow: number, entryHigh: number): number {
 /**
  * Order entry for BUY and SELL: zone high minus 1.
  * Example: Entry Zone 4060-4065 → entry 4064.
+ * SELL Entry Zone 4077-4067 → high 4077 → entry 4076.
  */
 export function entryPriceFromZone(entryHigh: number): number {
   return Number((entryHigh - 1).toFixed(5));

@@ -38,6 +38,7 @@ export async function POST(
   const allowed: TradeStatus[] = [
     "submitted",
     "partial",
+    "closing",
     "filled",
     "failed",
     "skipped",

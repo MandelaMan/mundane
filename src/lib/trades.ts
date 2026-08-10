@@ -1,15 +1,61 @@
 import { getConfig } from "./config";
 import { entryPriceFromZone, primaryTakeProfit } from "./parser";
-import { countOpenishTrades, saveTrade } from "./store";
+import {
+  countOpenishTrades,
+  listOpenishTrades,
+  saveTrade,
+} from "./store";
 import type { TradeOrder, TradingSignal } from "./types";
 
 function newId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
 }
 
+/**
+ * Mark prior open legs as failed (never sent) or closing (need MT5 cancel).
+ * Bridge closes MT5 tickets for `closing` before placing new pending legs.
+ */
+async function supersedeOpenTrades(
+  signalId: string
+): Promise<{ failed: number; closing: number }> {
+  const open = await listOpenishTrades();
+  const now = new Date().toISOString();
+  let failed = 0;
+  let closing = 0;
+  const reason = `Superseded by new signal ${signalId}`;
+
+  for (const trade of open) {
+    if (trade.status === "pending") {
+      await saveTrade({
+        ...trade,
+        status: "failed",
+        error: reason,
+        updatedAt: now,
+      });
+      failed += 1;
+      continue;
+    }
+
+    await saveTrade({
+      ...trade,
+      status: "closing",
+      error: reason,
+      updatedAt: now,
+    });
+    closing += 1;
+  }
+
+  return { failed, closing };
+}
+
 export async function enqueueTradeFromSignal(
   signal: TradingSignal
-): Promise<{ trades?: TradeOrder[]; trade?: TradeOrder; skipped?: string }> {
+): Promise<{
+  trades?: TradeOrder[];
+  trade?: TradeOrder;
+  skipped?: string;
+  superseded?: { failed: number; closing: number };
+}> {
   const config = getConfig();
 
   if (!config.autoExecute) {
@@ -25,11 +71,14 @@ export async function enqueueTradeFromSignal(
     return { skipped: "Signal has no take-profit levels" };
   }
 
+  const superseded = await supersedeOpenTrades(signal.id);
+
   const legs = config.tradesPerSignal;
   const open = await countOpenishTrades();
   if (open + legs > config.maxOpenTrades) {
     return {
       skipped: `Max open trades reached (${config.maxOpenTrades}); need ${legs} free slots`,
+      superseded,
     };
   }
 
@@ -63,7 +112,7 @@ export async function enqueueTradeFromSignal(
     trades.push(trade);
   }
 
-  return { trades, trade: trades[0] };
+  return { trades, trade: trades[0], superseded };
 }
 
 export function createSignalId(): string {
